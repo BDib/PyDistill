@@ -1,0 +1,23 @@
+usage: distill [-h] [-x] [-m] [-o] [-t] [-v] paths [paths ...]
+
+PyDistill: Professional Python Source Code Refinement.
+
+positional arguments:
+  paths              Target .py files or directories to distill.
+
+Processing Options:
+  -x, --docstrings   Strip triple-quote docstrings.
+  -m, --minify       Enable structural minification (requires python-minifier).
+  -o, --obfuscate    Scramble local variable names (requires python-minifier).
+
+Utility Options:
+  -t, --test         Dry-run: Preview changes without writing to disk.
+  -v, --verbose      Show detailed processing logs.
+
+optional arguments:
+  -h, --help         show this help message and exit
+
+Examples:
+  distill ./src                    # Standard cleanup
+  distill -m -o script.py          # Minify and Obfuscate
+  distill -x -t project/           # Dry-run with docstring removal
