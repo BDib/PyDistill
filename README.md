@@ -15,7 +15,6 @@
 * **Smart Skipping**: Automatically ignores hidden folders (starting with `.`) and system directories (starting with `__`) like `.git`, `.vscode`, and `__pycache__`.
 * **Dry-Run Mode**: Uses a test argument to log intended changes without modifying any files.
 * **Version Guarded**: Built-in checks to prevent execution on unsupported Python environments.
-* **Auto-Dependency Management**: PyDistill is self-bootstrapping. On the first use of minification or obfuscation flags, it will automatically attempt to install or update the necessary libraries to their latest versions.
 
 ---
 
@@ -91,6 +90,11 @@ distill [FLAGS] [PATHS]
 | `-x` | `--docstrings` | Removes triple-quote `"""` or `'''` docstrings. |
 | `-m` | `--minify` | Structural minification: shrinks code, combines imports, and removes type hints. |
 | `-o` | `--obfuscate` | Scrambles local variable names while keeping global interfaces intact. |
+| `--remove-hints` | | Specifically remove type hints. |
+| `--remove-pass` | | Specifically remove `pass` statements. |
+| `--combine-imports` | | Specifically combine imports. |
+| `--keep-blank-lines` | | Prevent removal of empty lines. |
+| `--keep-comments` | | Prevent removal of comments. |
 | `-t` | `--test` | **Dry-Run**: Preview operations and logs without modifying files. |
 | `-v` | `--verbose` | Enable detailed logging, including files with no changes. |
 | `-h` | `--help` | Show the help menu and usage examples. |
@@ -127,6 +131,8 @@ distill -x -t ./src_folder
 
 ## Technical Notes
 
-* **Logic Integrity**: PyDistill is conservative. It only deletes a line if it is entirely empty or consists solely of whitespace/comments.
+* **Logic Integrity**: PyDistill is conservative. It only deletes a line if it is entirely empty or consists solely of whitespace/comments (unless `--keep-blank-lines` or `--keep-comments` is used).
+* **Smart Docstring Removal**: The `-x` flag uses AST analysis to only remove actual docstrings, preserving other triple-quoted strings.
+* **Atomic Backups**: Creates a backup at `[stem]_Original[suffix]` before modification.
 * **Layered Processing**: Arguments are processed in a pipeline: Tokenizer Clean → Minification → Obfuscation.
 * **Feedback**: Upon completion, the script provides a final summary including the number of **Files Modified** and total **Lines Purged**.

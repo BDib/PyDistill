@@ -6,7 +6,7 @@ import argparse
 import tempfile
 import shutil
 import logging
-import subprocess
+import ast
 from pathlib import Path
 
 # --- 1. Version Guard ---
@@ -22,15 +22,18 @@ except ImportError:
     python_minifier = None
 
 # Configure Logger
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(message)s',
-    handlers=[logging.StreamHandler(sys.stdout)]
-)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(message)s',
+        handlers=[logging.StreamHandler(sys.stdout)]
+    )
 logger = logging.getLogger("PyDistill")
 
 class PyDistill:
-    def __init__(self, removing_docstrings=False, dry_run=False, minify=False, obfuscate=False, verbose=False):
+    def __init__(self, removing_docstrings=False, dry_run=False, minify=False, obfuscate=False, verbose=False,
+                 remove_hints=False, remove_pass=False, combine_imports=False,
+                 keep_blank_lines=False, keep_comments=False):
         self.target_extensions = [".py"]
         self.skip_prefixes = (".", "__")
         self.removing_docstrings = removing_docstrings
@@ -38,11 +41,19 @@ class PyDistill:
         self.minify = minify
         self.obfuscate = obfuscate
         self.verbose = verbose # Restored: For detailed logging control
+
+        # Granular Options
+        self.remove_hints = remove_hints or minify
+        self.remove_pass = remove_pass or minify
+        self.combine_imports = combine_imports or minify
+        self.keep_blank_lines = keep_blank_lines
+        self.keep_comments = keep_comments
+
         self.rewritten_files = 0
         self.rm_lines_sum = 0
 
     def process(self, path_str):
-        path_obj = Path(path_str).resolve()
+        path_obj = Path(path_str)
         
         if not path_obj.exists():
             logger.error(f"[ERROR]: Path not found: {path_str}")
@@ -67,21 +78,27 @@ class PyDistill:
         if path_obj.is_dir():
             if not self.dry_run: self._create_backup(path_obj, True)
             self._process_directory(path_obj)
-        elif path_obj.is_file():
-            if path_obj.suffix in self.target_extensions:
+        else:
+            # If it's a symlink, we should check if it points to a file and if we want to follow it.
+            # But the requirement was to NOT follow symlinks for safety.
+            if path_obj.is_symlink():
+                logger.warning(f"[SKIP SYMLINK]: {path_obj.name}")
+                return
+
+            if path_obj.is_file() and path_obj.suffix in self.target_extensions:
                 if not self.dry_run: self._create_backup(path_obj, False)
                 self._process_single_file(path_obj)
-            else:
+            elif path_obj.is_file():
                 logger.warning(f"[SKIP]: {path_obj.name} is not a supported .py file.")
 
     def _create_backup(self, path_obj, is_dir):
         try:
-            suffix = "_Original" if is_dir else f"-Original{path_obj.suffix}"
-            backup_name = f"{path_obj.name if is_dir else path_obj.stem}{suffix}"
+            # Unified Naming: [stem]_Original[suffix]
+            backup_name = f"{path_obj.stem}_Original{path_obj.suffix}"
             backup_path = path_obj.parent / backup_name
             
             if backup_path.exists():
-                if is_dir: shutil.rmtree(backup_path)
+                if backup_path.is_dir(): shutil.rmtree(backup_path)
                 else: os.remove(backup_path)
             
             if is_dir: shutil.copytree(path_obj, backup_path)
@@ -92,11 +109,19 @@ class PyDistill:
             sys.exit(1)
 
     def _process_directory(self, folder_path):
-        for entry in os.scandir(folder_path):
-            if entry.is_dir() and not entry.name.startswith(self.skip_prefixes):
-                self._process_directory(Path(entry.path))
-            elif entry.is_file() and entry.name.endswith(".py"):
-                self._process_single_file(Path(entry.path))
+        try:
+            for entry in os.scandir(folder_path):
+                # Security: skip symlinks to avoid infinite loops or out-of-scope modifications
+                if entry.is_symlink():
+                    if self.verbose: logger.info(f"  [SKIP SYMLINK]: {entry.name}")
+                    continue
+
+                if entry.is_dir() and not entry.name.startswith(self.skip_prefixes):
+                    self._process_directory(Path(entry.path))
+                elif entry.is_file() and entry.name.endswith(".py"):
+                    self._process_single_file(Path(entry.path))
+        except Exception as e:
+            logger.error(f"[ERROR]: Failed to scan directory {folder_path}: {e}")
 
     def _process_single_file(self, file_path):
         try:
@@ -109,16 +134,16 @@ class PyDistill:
             distilled_code = self._distill(source)
 
             # Stage 2: Advanced Layers
-            if self.minify or self.obfuscate:
+            if self.minify or self.obfuscate or self.remove_hints or self.remove_pass or self.combine_imports:
                 distilled_code = python_minifier.minify(
                     distilled_code,
-                    remove_annotations=True,
+                    remove_annotations=self.remove_hints,
                     remove_literal_statements=self.removing_docstrings,
-                    combine_imports=self.minify,
+                    combine_imports=self.combine_imports,
                     hoist_literals=self.minify,
                     rename_globals=False,
                     rename_locals=self.obfuscate,
-                    remove_pass=True
+                    remove_pass=self.remove_pass
                 )
 
             if distilled_code.strip() != source.strip():
@@ -137,24 +162,63 @@ class PyDistill:
         except Exception as e:
             logger.error(f"  [ERROR]: Could not process {file_path.name}: {e}")
 
+    def _get_docstring_positions(self, source):
+        """Returns a set of (start_line, start_col) for all docstrings in the source."""
+        docstring_positions = set()
+        try:
+            tree = ast.parse(source)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Module)):
+                    docstring = ast.get_docstring(node, clean=False)
+                    if docstring is not None:
+                        # Find the first statement if it's a Constant string
+                        body = node.body
+                        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+                            doc_node = body[0].value
+                            docstring_positions.add((doc_node.lineno, doc_node.col_offset))
+        except Exception:
+            pass # Fallback to empty if parsing fails
+        return docstring_positions
+
     def _distill(self, source):
         result = []
-        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        docstring_positions = self._get_docstring_positions(source) if self.removing_docstrings else set()
+
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
         last_lineno, last_col = -1, 0
+
         for tok_type, tok_string, (srow, scol), (erow, ecol), line in tokens:
+            # Preserve Shebang
             if srow == 1 and tok_type == tokenize.COMMENT and tok_string.startswith("#!"):
                 result.append(tok_string)
                 last_lineno, last_col = erow, ecol
                 continue
-            if tok_type == tokenize.COMMENT: continue
-            if self.removing_docstrings and tok_type == tokenize.STRING and tok_string.startswith(('"""', "'''")): continue
-            if srow > last_lineno: last_col = 0
-            if scol > last_col: result.append(" " * (scol - last_col))
+
+            # Remove Comments
+            if tok_type == tokenize.COMMENT and not self.keep_comments:
+                continue
+
+            # Selective Docstring Removal
+            if self.removing_docstrings and tok_type == tokenize.STRING:
+                if (srow, scol) in docstring_positions:
+                    continue
+
+            # Preserve significant whitespace
+            if srow > last_lineno:
+                last_col = 0
+            if scol > last_col:
+                result.append(" " * (scol - last_col))
+
             result.append(tok_string)
             last_lineno, last_col = erow, ecol
 
         full_text = "".join(result)
-        lines = [l.rstrip() for l in full_text.splitlines() if l.strip()]
+        # Final cleanup of empty lines
+        if self.keep_blank_lines:
+            lines = [l.rstrip() for l in full_text.splitlines()]
+        else:
+            lines = [l.rstrip() for l in full_text.splitlines() if l.strip()]
+
         self.rm_lines_sum += (len(source.splitlines()) - len(lines))
         return "\n".join(lines)
 
@@ -180,6 +244,14 @@ Examples:
     group.add_argument("-m", "--minify", action="store_true", help="Enable structural minification (requires python-minifier).")
     group.add_argument("-o", "--obfuscate", action="store_true", help="Scramble local variable names (requires python-minifier).")
 
+    # Granular Options
+    granular = parser.add_argument_group("Granular Options")
+    granular.add_argument("--remove-hints", action="store_true", help="Specifically remove type hints.")
+    granular.add_argument("--remove-pass", action="store_true", help="Specifically remove pass statements.")
+    granular.add_argument("--combine-imports", action="store_true", help="Specifically combine imports.")
+    granular.add_argument("--keep-blank-lines", action="store_true", help="Prevent removal of empty lines.")
+    granular.add_argument("--keep-comments", action="store_true", help="Prevent removal of comments.")
+
     # Utility Toggles
     util = parser.add_argument_group("Utility Options")
     util.add_argument("-t", "--test", action="store_true", help="Dry-run: Preview changes without writing to disk.")
@@ -196,7 +268,12 @@ Examples:
         dry_run=args.test,
         minify=args.minify,
         obfuscate=args.obfuscate,
-        verbose=args.verbose
+        verbose=args.verbose,
+        remove_hints=args.remove_hints,
+        remove_pass=args.remove_pass,
+        combine_imports=args.combine_imports,
+        keep_blank_lines=args.keep_blank_lines,
+        keep_comments=args.keep_comments
     )
 
     for p in args.paths:
